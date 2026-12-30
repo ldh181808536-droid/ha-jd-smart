@@ -62,7 +62,38 @@ NOTIFY_VALUES = {
     "off": "-1",
     "不通知": "-1",
 }
+KEEP_VALUES = {
+    "",
+    "keep",
+    "unchanged",
+    "不修改",
+    "保持",
+    "保持原样",
+}
+TRUE_VALUES = {
+    "1",
+    "true",
+    "yes",
+    "on",
+    "开",
+    "开机",
+    "开启",
+    "打开",
+}
+FALSE_VALUES = {
+    "0",
+    "false",
+    "no",
+    "off",
+    "关",
+    "关机",
+    "关闭",
+}
 HEATER_STREAM_ORDER = ("Power", "SetTemperature", "HumidityPower")
+ACTION_BOOL = vol.Any(cv.boolean, cv.string)
+ACTION_TEMPERATURE = vol.Any(
+    vol.All(vol.Coerce(float), vol.Range(min=18, max=35)), cv.string
+)
 
 BASE_SCHEMA = {
     vol.Optional(ATTR_ENTITY_ID): cv.entity_ids,
@@ -77,14 +108,12 @@ ADD_SCHEMA = vol.Schema(
         vol.Optional("weekdays"): vol.Any(
             cv.string, [vol.Any(vol.Coerce(int), cv.string)]
         ),
-        vol.Optional("power"): cv.boolean,
-        vol.Optional("temperature"): vol.All(
-            vol.Coerce(float), vol.Range(min=18, max=35)
-        ),
-        vol.Optional("humidify"): cv.boolean,
+        vol.Optional("power"): ACTION_BOOL,
+        vol.Optional("temperature"): ACTION_TEMPERATURE,
+        vol.Optional("humidify"): ACTION_BOOL,
         vol.Optional("name"): cv.string,
         vol.Optional("notify"): cv.string,
-        vol.Optional("enabled"): cv.boolean,
+        vol.Optional("enabled"): ACTION_BOOL,
     },
     extra=vol.ALLOW_EXTRA,
 )
@@ -97,14 +126,12 @@ MODIFY_SCHEMA = vol.Schema(
         vol.Optional("weekdays"): vol.Any(
             cv.string, [vol.Any(vol.Coerce(int), cv.string)]
         ),
-        vol.Optional("power"): cv.boolean,
-        vol.Optional("temperature"): vol.All(
-            vol.Coerce(float), vol.Range(min=18, max=35)
-        ),
-        vol.Optional("humidify"): cv.boolean,
+        vol.Optional("power"): ACTION_BOOL,
+        vol.Optional("temperature"): ACTION_TEMPERATURE,
+        vol.Optional("humidify"): ACTION_BOOL,
         vol.Optional("name"): cv.string,
         vol.Optional("notify"): cv.string,
-        vol.Optional("enabled"): cv.boolean,
+        vol.Optional("enabled"): ACTION_BOOL,
     },
     extra=vol.ALLOW_EXTRA,
 )
@@ -121,7 +148,7 @@ CONTROL_SCHEMA = vol.Schema(
     {
         **BASE_SCHEMA,
         vol.Required("task_id"): vol.Any(cv.string, vol.Coerce(int)),
-        vol.Required("enabled"): cv.boolean,
+        vol.Required("enabled"): ACTION_BOOL,
     },
     extra=vol.ALLOW_EXTRA,
 )
@@ -313,9 +340,67 @@ def _build_time_express(time_value: str, weekdays: list[int]) -> str:
     return f"{minute:02d}_{hour:02d}_{run_date.day}_{run_date.month}_*_{run_date.year}"
 
 
+def _is_keep_value(value: Any) -> bool:
+    """Return whether an optional form field means leave unchanged."""
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return value.strip().lower() in KEEP_VALUES
+    return False
+
+
+def _parse_optional_bool(value: Any, field: str = "value") -> bool | None:
+    """Parse an optional boolean allowing keep/on/off strings."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in KEEP_VALUES:
+        return None
+    if text in TRUE_VALUES:
+        return True
+    if text in FALSE_VALUES:
+        return False
+    raise ServiceValidationError(
+        f"Invalid {field} '{value}'; use keep, on or off"
+    )
+
+
+def _parse_optional_temperature(value: Any) -> float | None:
+    """Parse an optional temperature, treating keep/blank as unchanged."""
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        temperature = float(value)
+    else:
+        text = str(value).strip().lower()
+        if text in KEEP_VALUES:
+            return None
+        try:
+            temperature = float(text)
+        except ValueError as err:
+            raise ServiceValidationError(
+                f"Invalid temperature '{value}'; use 18-35 or keep"
+            ) from err
+    if not 18 <= temperature <= 35:
+        raise ServiceValidationError("temperature must be between 18 and 35")
+    return temperature
+
+
+def _parse_optional_text(value: Any) -> str | None:
+    """Return a trimmed text value, or None when the field should be kept."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if text.lower() in KEEP_VALUES:
+        return None
+    return text
+
+
 def _parse_notify(value: Any, default: str | None) -> str:
     """Map friendly notify setting to JD pmg_setting."""
-    if value is None:
+    if value is None or _is_keep_value(value):
         if default is None:
             return "1"
         return str(default)
@@ -330,9 +415,9 @@ def _parse_notify(value: Any, default: str | None) -> str:
 
 
 def _build_streams(
-    power: Any,
-    temperature: Any,
-    humidify: Any,
+    power: bool | None,
+    temperature: float | None,
+    humidify: bool | None,
     existing: dict[str, str] | None = None,
 ) -> list[dict[str, str]]:
     """Build task_express stream list, preserving existing values when merging."""
@@ -340,10 +425,7 @@ def _build_streams(
     if power is not None:
         actions["Power"] = "1" if power else "0"
     if temperature is not None:
-        temperature_value = float(temperature)
-        if not 18 <= temperature_value <= 35:
-            raise ServiceValidationError("temperature must be between 18 and 35")
-        actions["SetTemperature"] = f"{temperature_value:.1f}"
+        actions["SetTemperature"] = f"{float(temperature):.1f}"
     if humidify is not None:
         actions["HumidityPower"] = "1" if humidify else "0"
     ordered = [key for key in HEATER_STREAM_ORDER if key in actions]
@@ -378,9 +460,9 @@ async def _async_handle_add(call: ServiceCall) -> dict[str, Any]:
     time_value = call.data["time"]
     weekdays = _parse_weekdays(call.data.get("weekdays"))
     streams = _build_streams(
-        call.data.get("power"),
-        call.data.get("temperature"),
-        call.data.get("humidify"),
+        _parse_optional_bool(call.data.get("power"), "power"),
+        _parse_optional_temperature(call.data.get("temperature")),
+        _parse_optional_bool(call.data.get("humidify"), "humidify"),
     )
     name = str(call.data.get("name") or "定时任务").strip() or "定时任务"
     task: dict[str, Any] = {
@@ -400,7 +482,12 @@ async def _async_handle_add(call: ServiceCall) -> dict[str, Any]:
     task_id = None
     if isinstance(result, dict) and result.get("task_id") is not None:
         task_id = str(result["task_id"])
-    if task_id and call.data.get("enabled") is False:
+    enabled_value = (
+        _parse_optional_bool(call.data.get("enabled"), "enabled")
+        if "enabled" in call.data
+        else None
+    )
+    if task_id and enabled_value is False:
         try:
             await coordinator.async_control_timed_task(task_id, False)
         except JdSmartError as err:
@@ -433,36 +520,41 @@ async def _async_handle_modify(call: ServiceCall) -> dict[str, Any]:
     if existing is None:
         raise ServiceValidationError(f"Timed task {task_id} was not found")
 
-    time_provided = "time" in call.data
-    weekdays_provided = "weekdays" in call.data
-    if not time_provided and not weekdays_provided:
+    time_value = (
+        _parse_optional_text(call.data.get("time"))
+        if "time" in call.data
+        else None
+    )
+    weekday_value = call.data.get("weekdays") if "weekdays" in call.data else None
+    weekdays_provided = "weekdays" in call.data and not _is_keep_value(
+        weekday_value
+    )
+    if time_value is None and not weekdays_provided:
         time_express = existing.time_express
-    elif time_provided:
+    elif time_value is not None:
         weekdays = (
-            _parse_weekdays(call.data.get("weekdays"))
+            _parse_weekdays(weekday_value)
             if weekdays_provided
             else list(existing.weekdays)
         )
-        time_express = _build_time_express(call.data["time"], weekdays)
+        time_express = _build_time_express(time_value, weekdays)
     else:
         if not existing.time:
             raise ServiceValidationError(
                 "time is required when changing weekdays of this task"
             )
         time_express = _build_time_express(
-            existing.time, _parse_weekdays(call.data.get("weekdays"))
+            existing.time, _parse_weekdays(weekday_value)
         )
 
     streams = _build_streams(
-        call.data.get("power"),
-        call.data.get("temperature"),
-        call.data.get("humidify"),
+        _parse_optional_bool(call.data.get("power"), "power"),
+        _parse_optional_temperature(call.data.get("temperature")),
+        _parse_optional_bool(call.data.get("humidify"), "humidify"),
         existing=existing.actions,
     )
-    name = (
-        str(call.data.get("name") or existing.name or "定时任务").strip()
-        or "定时任务"
-    )
+    name_value = _parse_optional_text(call.data.get("name"))
+    name = name_value or existing.name or "定时任务"
     task: dict[str, Any] = {
         "task_id": _task_id_value(task_id),
         "app_time": dt_util.now().strftime("%Y-%m-%d %H:%M"),
@@ -475,12 +567,15 @@ async def _async_handle_modify(call: ServiceCall) -> dict[str, Any]:
         ),
         "tags": existing.tags,
     }
+    enabled_value = (
+        _parse_optional_bool(call.data.get("enabled"), "enabled")
+        if "enabled" in call.data
+        else None
+    )
     try:
         await coordinator.async_modify_timed_task(task)
-        if "enabled" in call.data:
-            await coordinator.async_control_timed_task(
-                task_id, bool(call.data["enabled"])
-            )
+        if enabled_value is not None:
+            await coordinator.async_control_timed_task(task_id, enabled_value)
     except JdSmartError as err:
         raise HomeAssistantError(f"Unable to modify JD Smart timed task: {err}") from err
     LOGGER.info(
@@ -517,7 +612,9 @@ async def _async_handle_control(call: ServiceCall) -> dict[str, Any]:
     hass = call.hass
     coordinator = _resolve_coordinator(hass, call)
     task_id = str(call.data["task_id"])
-    enabled = bool(call.data["enabled"])
+    enabled = _parse_optional_bool(call.data["enabled"], "enabled")
+    if enabled is None:
+        raise ServiceValidationError("enabled must be on or off")
     try:
         await coordinator.async_control_timed_task(task_id, enabled)
     except JdSmartError as err:
