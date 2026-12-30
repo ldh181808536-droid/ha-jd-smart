@@ -122,6 +122,9 @@ HEATER_SENSORS: tuple[JdSmartSensorDescription, ...] = (
         key="heater_error",
         stream_id="Error",
         translation_key="heater_error",
+        # The JD Home app shows "无报警" (no alarm) for Error=0; other codes are
+        # not documented, so they stay raw numbers for now.
+        value_map={"0": "无报警"},
         entity_category=EntityCategory.DIAGNOSTIC,
     ),
     JdSmartSensorDescription(
