@@ -215,6 +215,9 @@
       },
       "heater_timer": {
         "name": "定时小时"
+      },
+      "heater_timed_tasks": {
+        "name": "定时任务"
       }
     },
     "switch": {

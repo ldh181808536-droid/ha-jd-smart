@@ -161,7 +161,115 @@ async def async_setup_entry(
             if streams is None
             or resolve_stream_id(streams, description.stream_id) is not None
         )
+        if coordinator.device_type == DEVICE_TYPE_HEATER:
+            entities.append(JdSmartTimedTaskSensor(coordinator))
     async_add_entities(entities)
+
+
+class JdSmartTimedTaskSensor(JdSmartEntity, SensorEntity):
+    """Expose JD Smart cloud timed tasks for heaters."""
+
+    _attr_translation_key = "heater_timed_tasks"
+    _attr_icon = "mdi:calendar-clock"
+
+    def __init__(self, coordinator) -> None:
+        """Initialize timed-task sensor."""
+        super().__init__(coordinator, "heater_timed_tasks")
+
+    @property
+    def native_value(self) -> int:
+        """Return number of cloud timed tasks."""
+        return len(self.coordinator.timed_tasks)
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return task list and the next enabled task."""
+        tasks = [
+            {
+                "task_id": task.task_id,
+                "name": task.name,
+                "enabled": task.enabled,
+                "time": task.time,
+                "weekdays": list(task.weekdays),
+                "repeat": _format_repeat(task.weekdays, task.one_time_date),
+                "one_time_date": task.one_time_date,
+                "time_express": task.time_express,
+                "next_execute_time": task.next_execute_time,
+                "next_left_minutes": task.next_left_minutes,
+                "actions": task.actions,
+                "action_summary": _format_actions(task.actions),
+                "notify": task.pmg_setting,
+                "last_execute_time": task.last_execute_time,
+                "last_execute_result": task.last_execute_result,
+            }
+            for task in self.coordinator.timed_tasks
+        ]
+        enabled_tasks = [
+            task for task in self.coordinator.timed_tasks if task.enabled
+        ]
+        upcoming: str | None = None
+        if enabled_tasks:
+            nearest = min(enabled_tasks, key=_task_left_minutes)
+            upcoming = " ".join(
+                part for part in (nearest.time, nearest.name) if part
+            ).strip() or None
+        return {
+            "feed_id": self.coordinator.feed_id,
+            "tasks": tasks,
+            "upcoming": upcoming,
+        }
+
+
+def _task_left_minutes(task) -> float:
+    """Sort helper for the next enabled task."""
+    try:
+        return float(task.next_left_minutes)
+    except (TypeError, ValueError):
+        return float("inf")
+
+
+_WEEKDAY_NAMES = {
+    1: "周一",
+    2: "周二",
+    3: "周三",
+    4: "周四",
+    5: "周五",
+    6: "周六",
+    7: "周日",
+}
+
+
+def _format_repeat(weekdays: tuple[int, ...], one_time_date: str | None) -> str:
+    """Return a human-readable repeat description."""
+    if weekdays:
+        if weekdays == (1, 2, 3, 4, 5, 6, 7):
+            return "每天"
+        return "、".join(_WEEKDAY_NAMES.get(day, str(day)) for day in weekdays)
+    if one_time_date:
+        return f"仅一次（{one_time_date}）"
+    return "仅一次"
+
+
+def _format_actions(actions: dict[str, str]) -> str:
+    """Return a compact Chinese summary of task stream actions."""
+    parts: list[str] = []
+    power = actions.get("Power", actions.get("power"))
+    if power is not None:
+        parts.append("开机" if str(power) == "1" else "关机")
+    temperature = actions.get("SetTemperature", actions.get("settemp"))
+    if temperature not in (None, ""):
+        try:
+            parts.append(f"温度 {float(temperature):g}℃")
+        except (TypeError, ValueError):
+            parts.append(f"温度 {temperature}℃")
+    humidity = actions.get("HumidityPower")
+    if humidity is not None:
+        parts.append("开启加湿" if str(humidity) == "1" else "关闭加湿")
+    for key, value in actions.items():
+        if key in ("Power", "power", "SetTemperature", "settemp", "HumidityPower"):
+            continue
+        parts.append(f"{key}={value}")
+    return " / ".join(parts) if parts else "无动作"
 
 
 class JdSmartSensor(JdSmartEntity, SensorEntity):

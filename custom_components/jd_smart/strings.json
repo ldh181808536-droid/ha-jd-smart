@@ -206,6 +206,9 @@
       },
       "heater_timer": {
         "name": "Timer hours"
+      },
+      "heater_timed_tasks": {
+        "name": "Scheduled tasks"
       }
     },
     "select": {

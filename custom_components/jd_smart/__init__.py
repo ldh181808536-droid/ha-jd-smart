@@ -50,6 +50,7 @@ from .coordinator import (
     JdSmartCoordinator,
     JdSmartRuntimeData,
 )
+from .services import async_setup_services
 
 PLATFORMS: list[Platform] = [
     Platform.CLIMATE,
@@ -135,6 +136,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: JdSmartConfigEntry) -> b
         auth_retry_manager=auth_retry_manager,
     )
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    async_setup_services(hass)
 
     async def async_refresh_version(now: datetime) -> None:
         await _async_refresh_app_version(hass, entry, client, now)

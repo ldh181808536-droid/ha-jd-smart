@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Any, Awaitable, Callable, TypeVar
 
 import homeassistant.util.dt as dt_util
 from homeassistant.components import persistent_notification
@@ -22,6 +23,7 @@ from .api import (
     JdSmartError,
     JdSmartLoginExpiredError,
     JdSmartSnapshot,
+    JdSmartTimedTask,
     JdSmartTokenRefreshError,
 )
 from .const import (
@@ -29,6 +31,7 @@ from .const import (
     CONF_COOKIE,
     CONF_TGT,
     DEFAULT_SCAN_INTERVAL,
+    DEVICE_TYPE_HEATER,
     DOMAIN,
     FAST_POLL_DURATION,
     FAST_POLL_INTERVAL,
@@ -38,6 +41,7 @@ from .const import (
 )
 
 type JdSmartConfigEntry = ConfigEntry[JdSmartRuntimeData]
+_T = TypeVar("_T")
 
 
 @dataclass
@@ -237,6 +241,7 @@ class JdSmartCoordinator(DataUpdateCoordinator[JdSmartSnapshot]):
         self.device_name = device_name
         self.device_type = device_type
         self.auth_retry_manager = auth_retry_manager
+        self.timed_tasks: list[JdSmartTimedTask] = []
         self._fast_poll_cancel: Callable[[], None] | None = None
         self._consecutive_update_failures = 0
         self.auth_retry_pending = False
@@ -251,6 +256,7 @@ class JdSmartCoordinator(DataUpdateCoordinator[JdSmartSnapshot]):
             snapshot = await self._async_fetch_snapshot(digest)
             self._consecutive_update_failures = 0
             self.auth_retry_manager.async_mark_recovered()
+            await self._async_refresh_timed_tasks()
             return snapshot
         except JdSmartAuthError as err:
             LOGGER.info("JD Smart snapshot authentication failed; refreshing token")
@@ -277,6 +283,7 @@ class JdSmartCoordinator(DataUpdateCoordinator[JdSmartSnapshot]):
                 ) from retry_err
             self._consecutive_update_failures = 0
             self.auth_retry_manager.async_mark_recovered()
+            await self._async_refresh_timed_tasks()
             return snapshot
         except JdSmartCannotConnectError as err:
             if self.data is None:
@@ -389,6 +396,96 @@ class JdSmartCoordinator(DataUpdateCoordinator[JdSmartSnapshot]):
                 self.async_set_updated_data(snapshot)
         self.trigger_fast_polling()
         await self.async_request_refresh()
+
+    async def _async_refresh_timed_tasks(self) -> None:
+        """Fetch cloud timed tasks for heaters without failing state updates."""
+        if self.device_type != DEVICE_TYPE_HEATER:
+            return
+        try:
+            self.timed_tasks = await self.client.async_get_timed_tasks(
+                [self.feed_id]
+            )
+        except JdSmartError as err:
+            LOGGER.warning(
+                "JD Smart timed task refresh failed: feed_id=%s, error=%s",
+                self.feed_id,
+                err,
+            )
+
+    async def async_refresh_timed_tasks(self) -> None:
+        """Refresh timed tasks and notify listeners."""
+        await self._async_refresh_timed_tasks()
+        self.async_update_listeners()
+
+    async def _async_run_timed_task_call(
+        self,
+        operation: Callable[[], Awaitable[_T]],
+    ) -> _T:
+        """Run a timed-task write with one authentication refresh retry."""
+        failed_tgt = self.client.credentials.tgt
+        try:
+            result = await operation()
+        except JdSmartAuthError as err:
+            if not await self.auth_retry_manager.async_handle_auth_failure(
+                failed_tgt, err
+            ):
+                raise UpdateFailed(
+                    "JD Smart authentication refresh is scheduled"
+                ) from err
+            result = await operation()
+            self.auth_retry_manager.async_mark_recovered()
+        await self._async_refresh_timed_tasks()
+        self.async_update_listeners()
+        return result
+
+    async def async_add_timed_task(self, timed_task: dict[str, Any]) -> Any:
+        """Add a cloud timed task."""
+        result = await self._async_run_timed_task_call(
+            lambda: self.client.async_add_timed_task(timed_task)
+        )
+        LOGGER.info(
+            "JD Smart timed task added: feed_id=%s, result=%s",
+            self.feed_id,
+            result,
+        )
+        return result
+
+    async def async_modify_timed_task(self, timed_task: dict[str, Any]) -> Any:
+        """Modify a cloud timed task."""
+        result = await self._async_run_timed_task_call(
+            lambda: self.client.async_modify_timed_task(timed_task)
+        )
+        LOGGER.info(
+            "JD Smart timed task modified: feed_id=%s, task_id=%s",
+            self.feed_id,
+            timed_task.get("task_id"),
+        )
+        return result
+
+    async def async_remove_timed_task(self, task_id: str) -> Any:
+        """Remove a cloud timed task."""
+        result = await self._async_run_timed_task_call(
+            lambda: self.client.async_remove_timed_task(task_id)
+        )
+        LOGGER.info(
+            "JD Smart timed task removed: feed_id=%s, task_id=%s",
+            self.feed_id,
+            task_id,
+        )
+        return result
+
+    async def async_control_timed_task(self, task_id: str, enabled: bool) -> Any:
+        """Enable or disable a cloud timed task."""
+        result = await self._async_run_timed_task_call(
+            lambda: self.client.async_control_timed_task(task_id, enabled)
+        )
+        LOGGER.info(
+            "JD Smart timed task controlled: feed_id=%s, task_id=%s, enabled=%s",
+            self.feed_id,
+            task_id,
+            enabled,
+        )
+        return result
 
     async def _async_handle_update_failure(self, err: JdSmartError) -> None:
         """Handle repeated update failures."""

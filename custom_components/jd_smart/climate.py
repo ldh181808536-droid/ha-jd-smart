@@ -221,7 +221,7 @@ class JdSmartHeaterClimate(JdSmartEntity, ClimateEntity):
         | ClimateEntityFeature.TURN_OFF
     )
     _attr_temperature_unit = UnitOfTemperature.CELSIUS
-    _attr_min_temp = 5
+    _attr_min_temp = 18
     _attr_max_temp = 35
     _attr_target_temperature_step = 1
     _attr_hvac_modes = [HVACMode.OFF, HVACMode.HEAT]

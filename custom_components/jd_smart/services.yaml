@@ -1,0 +1,156 @@
+add_timed_task:
+  name: 添加定时任务
+  description: 在京东小家云端为取暖器添加一条定时任务（修改设备端定时小时请用 number 实体）。
+  fields:
+    entity_id:
+      name: 取暖器实体
+      description: 可选，选择目标取暖器（任意属于该设备的实体）。
+      selector:
+        entity:
+          integration: jd_smart
+    time:
+      name: 执行时间
+      description: 例如 07:30，格式为 HH:MM。
+      required: true
+      selector:
+        text:
+    weekdays:
+      name: 重复星期
+      description: 留空/once 表示仅一次；daily 每天；workdays 周一至周五；weekends 周末；也可填 1-7（1=周一）或逗号分隔，如 1,3,5。
+      selector:
+        text:
+    power:
+      name: 开关机
+      description: 到点开机或关机（不填则不包含该动作）。
+      selector:
+        boolean:
+    temperature:
+      name: 目标温度
+      description: 18–35℃，不填则不修改温度。
+      selector:
+        number:
+          min: 18
+          max: 35
+          step: 1
+          unit_of_measurement: "°C"
+    humidify:
+      name: 加湿开关
+      description: 到点打开或关闭加湿（不填则不包含该动作）。
+      selector:
+        boolean:
+    name:
+      name: 任务名称
+      description: 可选，默认“定时任务”。
+      selector:
+        text:
+    notify:
+      name: 结果通知
+      description: 京东小家 App 的任务执行通知设置。
+      selector:
+        select:
+          options:
+            - value: all
+              label: 均通知
+            - value: failure
+              label: 仅执行失败通知
+            - value: none
+              label: 不通知
+    enabled:
+      name: 创建后启用
+      description: 默认启用。
+      selector:
+        boolean:
+
+modify_timed_task:
+  name: 修改定时任务
+  description: 修改一条京东小家云端定时任务的时间、重复规则、动作或名称。
+  fields:
+    entity_id:
+      name: 取暖器实体
+      selector:
+        entity:
+          integration: jd_smart
+    task_id:
+      name: 任务 ID
+      description: 可在“定时任务”传感器的 tasks 属性中查看。
+      required: true
+      selector:
+        text:
+    time:
+      name: 执行时间
+      selector:
+        text:
+    weekdays:
+      name: 重复星期
+      selector:
+        text:
+    power:
+      name: 开关机
+      selector:
+        boolean:
+    temperature:
+      name: 目标温度
+      selector:
+        number:
+          min: 18
+          max: 35
+          step: 1
+          unit_of_measurement: "°C"
+    humidify:
+      name: 加湿开关
+      selector:
+        boolean:
+    name:
+      name: 任务名称
+      selector:
+        text:
+    notify:
+      name: 结果通知
+      selector:
+        select:
+          options:
+            - value: all
+              label: 均通知
+            - value: failure
+              label: 仅执行失败通知
+            - value: none
+              label: 不通知
+    enabled:
+      name: 启用状态
+      selector:
+        boolean:
+
+remove_timed_task:
+  name: 删除定时任务
+  description: 删除一条京东小家云端定时任务。
+  fields:
+    entity_id:
+      name: 取暖器实体
+      selector:
+        entity:
+          integration: jd_smart
+    task_id:
+      name: 任务 ID
+      required: true
+      selector:
+        text:
+
+control_timed_task:
+  name: 启停定时任务
+  description: 启用或停用一条京东小家云端定时任务。
+  fields:
+    entity_id:
+      name: 取暖器实体
+      selector:
+        entity:
+          integration: jd_smart
+    task_id:
+      name: 任务 ID
+      required: true
+      selector:
+        text:
+    enabled:
+      name: 启用
+      required: true
+      selector:
+        boolean:

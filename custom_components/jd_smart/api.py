@@ -42,6 +42,11 @@ from .const import (
     JD_SMART_BASE_URL,
     LOGGER,
     SNAPSHOT_PATH,
+    TIMED_TASK_ADD_PATH,
+    TIMED_TASK_CONTROL_PATH,
+    TIMED_TASK_LIST_PATH,
+    TIMED_TASK_MODIFY_PATH,
+    TIMED_TASK_REMOVE_PATH,
 )
 
 WJLOGIN_REFRESH_URL = "https://wlogin.m.jd.com/applogin_v2"
@@ -178,6 +183,109 @@ class JdSmartSnapshot:
             from_device_success=bool(data.get("fromDeviceSuccess", False)),
             streams=streams,
         )
+
+
+@dataclass(slots=True)
+class JdSmartTimedTask:
+    """JD Smart cloud timed task."""
+
+    task_id: str
+    name: str
+    enabled: bool
+    time_express: str
+    time: str | None
+    weekdays: tuple[int, ...]
+    one_time_date: str | None
+    next_execute_time: str
+    next_left_minutes: str
+    actions: dict[str, str]
+    pmg_setting: str
+    tags: str
+    last_execute_time: str
+    last_execute_result: str
+
+    @classmethod
+    def from_api(cls, item: dict[str, Any]) -> JdSmartTimedTask:
+        """Build a timed task from a getTimedTaskByFeedIds item."""
+        time_express = str(item.get("task_time_express") or "")
+        time_value: str | None = None
+        weekdays: tuple[int, ...] = ()
+        one_time_date: str | None = None
+        parts = time_express.split("_")
+        if len(parts) >= 6:
+            try:
+                time_value = f"{int(parts[1]):02d}:{int(parts[0]):02d}"
+            except (TypeError, ValueError):
+                time_value = None
+            day, month, days_part, year = parts[2], parts[3], parts[4], parts[5]
+            if day == "*" and month == "*":
+                if days_part == "*":
+                    weekdays = (1, 2, 3, 4, 5, 6, 7)
+                else:
+                    try:
+                        weekdays = tuple(
+                            sorted(
+                                {
+                                    int(value)
+                                    for value in days_part.split(",")
+                                    if value.strip()
+                                }
+                            )
+                        )
+                    except (TypeError, ValueError):
+                        weekdays = ()
+            elif day != "*" and month != "*":
+                try:
+                    date_part = f"{int(month):02d}-{int(day):02d}"
+                    if year != "*":
+                        date_part = f"{year}-{date_part}"
+                    one_time_date = date_part
+                except (TypeError, ValueError):
+                    one_time_date = None
+        return cls(
+            task_id=str(item.get("task_id", "")),
+            name=str(item.get("task_name") or "定时任务"),
+            enabled=str(item.get("task_status", "")) == "1",
+            time_express=time_express,
+            time=time_value,
+            weekdays=weekdays,
+            one_time_date=one_time_date,
+            next_execute_time=str(item.get("next_excute_time") or ""),
+            next_left_minutes=str(item.get("next_left_minutes") or ""),
+            actions=_parse_task_actions(item.get("task_express")),
+            pmg_setting=str(item.get("pmg_setting", "1")),
+            tags=str(item.get("tags") or ""),
+            last_execute_time=str(item.get("last_excute_time") or ""),
+            last_execute_result=str(item.get("last_excute_result") or ""),
+        )
+
+
+def _parse_task_actions(raw: Any) -> dict[str, str]:
+    """Parse task_express into a flat stream_id -> value mapping."""
+    data = raw
+    if isinstance(data, str):
+        try:
+            data = json.loads(data)
+        except json.JSONDecodeError:
+            return {}
+    actions: dict[str, str] = {}
+    if not isinstance(data, list):
+        return actions
+    for group in data:
+        if not isinstance(group, dict):
+            continue
+        streams = group.get("stream")
+        if not isinstance(streams, list):
+            continue
+        for item in streams:
+            if not isinstance(item, dict):
+                continue
+            if "stream_id" in item:
+                actions[str(item["stream_id"])] = str(item.get("stream_value", ""))
+                continue
+            for key, value in item.items():
+                actions[str(key)] = str(value)
+    return actions
 
 
 @dataclass(slots=True)
@@ -1402,6 +1510,85 @@ class JdSmartClient:
             _truncate(json.dumps(result, ensure_ascii=False)),
         )
         raise JdSmartControlError(f"Unexpected control result: {result}")
+
+    async def async_get_timed_tasks(self, feed_ids: list[str]) -> list[JdSmartTimedTask]:
+        """Fetch cloud timed tasks for the given feed ids."""
+        raw_body = _json_dumps(
+            {"feed_ids": json.dumps(feed_ids, ensure_ascii=False, separators=(",", ":"))}
+        )
+        payload = await self._request_plain_json(TIMED_TASK_LIST_PATH, raw_body)
+        result = payload.get("result")
+        if isinstance(result, str):
+            try:
+                result = json.loads(result)
+            except json.JSONDecodeError:
+                return []
+        if not isinstance(result, list):
+            return []
+        return [
+            JdSmartTimedTask.from_api(item)
+            for item in result
+            if isinstance(item, dict)
+        ]
+
+    async def async_add_timed_task(self, timed_task: dict[str, Any]) -> Any:
+        """Create a cloud timed task."""
+        raw_body = _json_dumps(
+            {
+                "timed_task": json.dumps(
+                    timed_task, ensure_ascii=False, separators=(",", ":")
+                )
+            }
+        )
+        payload = await self._request_plain_json(TIMED_TASK_ADD_PATH, raw_body)
+        return _parse_timed_task_response(payload.get("result"))
+
+    async def async_modify_timed_task(self, timed_task: dict[str, Any]) -> Any:
+        """Modify a cloud timed task."""
+        raw_body = _json_dumps(
+            {
+                "timed_task": json.dumps(
+                    timed_task, ensure_ascii=False, separators=(",", ":")
+                )
+            }
+        )
+        payload = await self._request_plain_json(TIMED_TASK_MODIFY_PATH, raw_body)
+        return _parse_timed_task_response(payload.get("result"))
+
+    async def async_remove_timed_task(self, task_id: str) -> Any:
+        """Remove a cloud timed task."""
+        raw_body = _json_dumps(
+            {
+                "task_ids": json.dumps(
+                    [str(task_id)], ensure_ascii=False, separators=(",", ":")
+                )
+            }
+        )
+        payload = await self._request_plain_json(TIMED_TASK_REMOVE_PATH, raw_body)
+        return _parse_timed_task_response(payload.get("result"))
+
+    async def async_control_timed_task(self, task_id: str, enabled: bool) -> Any:
+        """Enable or disable a cloud timed task."""
+        raw_body = _json_dumps(
+            {
+                "task_ids": json.dumps(
+                    [str(task_id)], ensure_ascii=False, separators=(",", ":")
+                ),
+                "control": 1 if enabled else 0,
+            }
+        )
+        payload = await self._request_plain_json(TIMED_TASK_CONTROL_PATH, raw_body)
+        return _parse_timed_task_response(payload.get("result"))
+
+
+def _parse_timed_task_response(result: Any) -> Any:
+    """Return a decoded timed-task API result when it is JSON text."""
+    if isinstance(result, str):
+        try:
+            return json.loads(result)
+        except json.JSONDecodeError:
+            return result
+    return result
 
 
 def _truncate(value: str, limit: int = 1000) -> str:
