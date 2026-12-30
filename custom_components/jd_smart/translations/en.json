@@ -12,7 +12,12 @@
       "invalid_curl": "Could not parse the curl command. Paste the full request including the Cookie and tgt headers, or fill the fields manually.",
       "unsupported_device": "This device type is not supported. A notification includes a link for submitting a pull request.",
       "token_refresh_failed": "Authentication refresh failed. Check the notification for details or enter new authentication data manually.",
-      "unknown": "Unexpected error"
+      "unknown": "Unexpected error",
+      "login_failed": "Login failed: {reason}",
+      "qr_request_failed": "Could not create a JD login QR code. Try again or use another login method.",
+      "qr_not_scanned": "QR code has not been scanned yet. Scan it with the JD Smart app, confirm, then submit again.",
+      "qr_not_confirmed": "QR code scanned. Confirm the login in the JD Smart app, then submit again.",
+      "qr_login_failed": "QR login failed or expired. Choose QR login again to refresh the code."
     },
     "step": {
       "action": {
@@ -70,6 +75,34 @@
           "selected_devices": "Devices"
         },
         "description": "Select one or more devices to add (air conditioners, heaters, and smart plugs). Already configured devices are hidden."
+      },
+      "login_method": {
+        "data": {
+          "login_method": "Login method"
+        },
+        "description": "Choose how to log in. QR login is recommended because JD password/SMS login usually requires a slider captcha."
+      },
+      "qr_login": {
+        "description": "{notice}\n\nOpen the JD Smart app, scan the QR code below and confirm login:\n{qr_url}\n\nIf the image is not shown, open the link above. After confirming in the app, submit this form to finish login."
+      },
+      "password_login": {
+        "data": {
+          "account": "JD account / phone",
+          "password": "Password"
+        },
+        "description": "Log in with your JD account and password. {reason}"
+      },
+      "sms_login": {
+        "data": {
+          "phone": "Phone number"
+        },
+        "description": "Enter a phone number to request a JD SMS login code. {reason}"
+      },
+      "sms_code": {
+        "data": {
+          "sms_code": "SMS code"
+        },
+        "description": "Enter the SMS code sent to {phone}. {reason}"
       }
     }
   },
@@ -78,7 +111,16 @@
       "options": {
         "add_device": "Add devices",
         "manual_auth": "Manually enter authentication",
-        "refresh_auth": "Refresh authentication"
+        "refresh_auth": "Refresh authentication",
+        "account_login": "Account / SMS / QR login"
+      }
+    },
+    "login_method": {
+      "options": {
+        "qr": "QR code login (recommended)",
+        "sms": "SMS code login",
+        "password": "Account password login",
+        "curl": "Paste token / curl capture"
       }
     }
   },

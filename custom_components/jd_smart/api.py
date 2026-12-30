@@ -48,6 +48,7 @@ WJLOGIN_REFRESH_URL = "https://wlogin.m.jd.com/applogin_v2"
 WJLOGIN_APP_ID = 1421
 WJLOGIN_APP_NAME = "jdsmart"
 WJLOGIN_SDK_VERSION = "12.0.10"
+WJLOGIN_APP_VERSION_CODE = "534"
 WJLOGIN_RANDOM_KEY_ALPHABET = (
     "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 )
@@ -90,6 +91,44 @@ class JdSmartControlError(JdSmartError):
 
 class JdSmartTokenRefreshError(JdSmartAuthError):
     """Raised when JD login token refresh fails."""
+
+
+class JdSmartLoginError(JdSmartAuthError):
+    """Raised when interactive JD login fails."""
+
+
+class JdSmartCaptchaRequired(JdSmartLoginError):
+    """Raised when JD asks for a slider captcha token."""
+
+    def __init__(self, message: str = "", sid: str = "") -> None:
+        """Initialize captcha error."""
+        super().__init__(message or "JD requires captcha verification")
+        self.sid = sid
+
+
+class JdSmartLoginQrPending(JdSmartLoginError):
+    """Raised while a JD QR login is waiting for scan or confirmation."""
+
+    def __init__(self, status: str, message: str = "") -> None:
+        """Initialize pending QR state."""
+        super().__init__(message or status)
+        self.status = status
+
+
+@dataclass(slots=True)
+class JdSmartLoginResult:
+    """Result of a successful JD interactive login."""
+
+    tgt: str
+    pin: str
+
+
+@dataclass(slots=True)
+class JdSmartLoginQr:
+    """Downloaded QR login image and its polling key."""
+
+    key: str
+    png: bytes
 
 
 @dataclass(slots=True)
@@ -644,6 +683,323 @@ def _parse_refresh_a2_response(packet: bytes) -> str:
             return _base64_url_no_padding(value)
         pos += length
     raise JdSmartTokenRefreshError("WJLogin response did not include a new TGT")
+
+
+def _tlv_login_device(profile: JdSmartDeviceProfile) -> bytes:
+    """Build the 52-char device GUID TLV used by interactive login."""
+    guid = hashlib.md5(
+        f"{profile.device_id}|wjlogin".encode()
+    ).hexdigest().upper()
+    header = (
+        (1).to_bytes(2, "big")
+        + (1).to_bytes(2, "big")
+        + (14).to_bytes(4, "big", signed=True)
+        + len(guid).to_bytes(2, "big")
+    )
+    return (header.hex() + guid).encode()
+
+
+def _tlv_login_app_info(profile: JdSmartDeviceProfile) -> bytes:
+    """Build the login app-info TLV accepted by WJLogin 12.0.10."""
+    builder = _PacketBuilder()
+    builder.short(3)
+    builder.short(WJLOGIN_APP_ID)
+    builder.short_string("android")
+    builder.short_string(profile.platform_version)
+    builder.short_string(profile.app_version)
+    builder.short_string("")
+    builder.short_string(WJLOGIN_APP_NAME)
+    builder.short_string("")
+    builder.short_string("")
+    builder.short_string(profile.device_id)
+    builder.int(1)
+    builder.short_string(WJLOGIN_SDK_VERSION)
+    builder.short_string(WJLOGIN_APP_VERSION_CODE)
+    builder.short_string("")
+    return builder.finish()[2:]
+
+
+def _build_login_packet(
+    profile: JdSmartDeviceProfile,
+    command: int,
+    sub_command: int,
+    extra: Any | None = None,
+) -> bytes:
+    """Build a WJLogin interactive-login packet."""
+    builder = _PacketBuilder()
+    builder.long(1)
+    builder.int(1)
+    builder.int(1)
+    builder.int(0)
+    builder.short(command)
+    builder.short(sub_command)
+    builder.short(WJLOGIN_APP_ID)
+    builder.short(273)
+    builder.byte(0)
+    builder.tlv(4, _tlv_login_device(profile))
+    builder.tlv(8, _tlv_login_app_info(profile))
+    builder.tlv(72, _tlv_common_union(profile))
+    builder.tlv(101, _tlv_device_101(profile))
+    if extra is not None:
+        extra(builder)
+    return builder.finish()
+
+
+def _parse_wjlogin_packet(packet: bytes) -> tuple[int, dict[int, bytes]]:
+    """Parse a WJLogin reply packet into code and TLV dictionary."""
+    if len(packet) < 31:
+        raise JdSmartLoginError("WJLogin response packet too short")
+    reply_code = packet[30]
+    fields: dict[int, bytes] = {}
+    pos = 31
+    while pos + 4 <= len(packet):
+        tag = int.from_bytes(packet[pos : pos + 2], "big")
+        length = int.from_bytes(packet[pos + 2 : pos + 4], "big")
+        pos += 4
+        if pos + length > len(packet):
+            break
+        fields[tag] = packet[pos : pos + length]
+        pos += length
+    return reply_code, fields
+
+
+def _tlv3_message(value: bytes) -> str:
+    """Extract Chinese (preferred) or English text from a TLV3 error."""
+    if len(value) < 6:
+        return value.decode(errors="replace").strip()
+    en_len = int.from_bytes(value[4:6], "big")
+    en = value[6 : 6 + en_len].decode(errors="replace").strip()
+    pos = 6 + en_len
+    zh = ""
+    if pos + 2 <= len(value):
+        zh_len = int.from_bytes(value[pos : pos + 2], "big")
+        zh = value[pos + 2 : pos + 2 + zh_len].decode(errors="replace").strip()
+    return zh or en
+
+
+def _wjlogin_error_text(reply_code: int, fields: dict[int, bytes]) -> str:
+    """Return readable WJLogin error text."""
+    message = _tlv3_message(fields.get(3, b""))
+    return message or f"WJLogin reply code: {reply_code}"
+
+
+def _login_result_from_fields(fields: dict[int, bytes]) -> JdSmartLoginResult:
+    """Extract A2/tgt and pin from a successful login response."""
+    tgt_value = fields.get(10)
+    if not tgt_value:
+        raise JdSmartLoginError("WJLogin response did not include an A2 token")
+    pin_value = fields.get(16, b"")
+    try:
+        pin = pin_value.decode().strip()
+    except UnicodeDecodeError:
+        pin = pin_value.decode(errors="ignore").strip()
+    if not pin:
+        raise JdSmartLoginError("WJLogin response did not include a pin")
+    return JdSmartLoginResult(
+        tgt=_base64_url_no_padding(tgt_value),
+        pin=pin,
+    )
+
+
+async def async_wjlogin_request(
+    session: ClientSession,
+    profile: JdSmartDeviceProfile,
+    packet: bytes,
+) -> tuple[int, dict[int, bytes]]:
+    """Send an encrypted WJLogin packet and decode its reply."""
+    random_key, raw_body = _wj_encrypt_msg(packet)
+    try:
+        async with session.post(
+            WJLOGIN_REFRESH_URL,
+            data=raw_body,
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "User-Agent": f"Android WJLoginSDK {WJLOGIN_SDK_VERSION}",
+            },
+            timeout=REQUEST_TIMEOUT,
+        ) as response:
+            text = await response.text()
+            if response.status != HTTPStatus.OK:
+                raise JdSmartCannotConnectError(
+                    f"WJLogin HTTP status: {response.status}"
+                )
+    except (ClientError, TimeoutError) as err:
+        raise JdSmartCannotConnectError(f"Unable to reach WJLogin: {err}") from err
+
+    reply = _wj_decrypt_msg(text, random_key)
+    if reply is None:
+        raise JdSmartLoginError("Unable to decrypt WJLogin response")
+    return _parse_wjlogin_packet(reply)
+
+
+async def async_get_login_captcha_sid(
+    session: ClientSession,
+    profile: JdSmartDeviceProfile,
+    login_type: int,
+    payload: dict[str, str],
+) -> str:
+    """Ask JD whether captcha is needed before password/SMS login."""
+    json_payload = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+    def extra(builder: _PacketBuilder) -> None:
+        builder.tlv(53, json_payload.encode())
+        builder.tlv(151, int(login_type).to_bytes(4, "big", signed=True))
+        builder.tlv(24, (0).to_bytes(4, "big", signed=True))
+
+    packet = _build_login_packet(profile, 39, 2, extra)
+    reply_code, fields = await async_wjlogin_request(session, profile, packet)
+    if reply_code == 0:
+        return fields.get(49, b"").decode(errors="ignore")
+    message = _wjlogin_error_text(reply_code, fields)
+    if reply_code == 200 or "captcha" in message.lower():
+        raise JdSmartCaptchaRequired(
+            message,
+            sid=fields.get(49, b"").decode(errors="ignore"),
+        )
+    raise JdSmartLoginError(message)
+
+
+async def async_login_with_password(
+    session: ClientSession,
+    profile: JdSmartDeviceProfile,
+    account: str,
+    password: str,
+    sid: str = "",
+    token: str = "",
+) -> JdSmartLoginResult:
+    """Login with JD account and password."""
+    password_hash = hashlib.md5(password.encode()).hexdigest()
+
+    def extra(builder: _PacketBuilder) -> None:
+        builder.tlv(2, _short_string(account) + _short_string(password_hash))
+        builder.tlv(55, b"")
+        builder.tlv(49, sid.encode())
+        builder.tlv(17, token.encode())
+        builder.tlv(24, (0).to_bytes(4, "big", signed=True))
+
+    packet = _build_login_packet(profile, 39, 3, extra)
+    reply_code, fields = await async_wjlogin_request(session, profile, packet)
+    if reply_code == 0:
+        return _login_result_from_fields(fields)
+    message = _wjlogin_error_text(reply_code, fields)
+    if reply_code == 17 or "captcha" in message.lower():
+        raise JdSmartCaptchaRequired(
+            message,
+            sid=fields.get(49, b"").decode(errors="ignore"),
+        )
+    raise JdSmartLoginError(message)
+
+
+async def async_send_login_sms(
+    session: ClientSession,
+    profile: JdSmartDeviceProfile,
+    phone: str,
+    country_code: str = "86",
+) -> None:
+    """Request a login SMS code (raises captcha when JD blocks it)."""
+    sid = await async_get_login_captcha_sid(
+        session,
+        profile,
+        3,
+        {"phone": phone, "countryCode": country_code},
+    )
+
+    def extra(builder: _PacketBuilder) -> None:
+        builder.tlv(25, phone.encode())
+        builder.tlv(77, country_code.encode())
+        builder.tlv(49, sid.encode())
+        builder.tlv(17, b"")
+        builder.tlv(24, (0).to_bytes(4, "big", signed=True))
+
+    packet = _build_login_packet(profile, 39, 4, extra)
+    reply_code, fields = await async_wjlogin_request(session, profile, packet)
+    if reply_code == 0:
+        return
+    message = _wjlogin_error_text(reply_code, fields)
+    if reply_code == 17 or "captcha" in message.lower():
+        raise JdSmartCaptchaRequired(
+            message,
+            sid=fields.get(49, b"").decode(errors="ignore"),
+        )
+    raise JdSmartLoginError(message)
+
+
+async def async_login_with_sms(
+    session: ClientSession,
+    profile: JdSmartDeviceProfile,
+    phone: str,
+    code: str,
+    country_code: str = "86",
+) -> JdSmartLoginResult:
+    """Login with a JD SMS verification code."""
+
+    def extra(builder: _PacketBuilder) -> None:
+        builder.tlv(25, phone.encode())
+        builder.tlv(26, code.encode())
+        builder.tlv(77, country_code.encode())
+
+    packet = _build_login_packet(profile, 39, 5, extra)
+    reply_code, fields = await async_wjlogin_request(session, profile, packet)
+    if reply_code == 0:
+        return _login_result_from_fields(fields)
+    message = _wjlogin_error_text(reply_code, fields)
+    if "captcha" in message.lower():
+        raise JdSmartCaptchaRequired(message)
+    raise JdSmartLoginError(message)
+
+
+async def async_request_login_qr(
+    session: ClientSession,
+    profile: JdSmartDeviceProfile,
+    size: int = 200,
+    qr_type: int = 1,
+) -> JdSmartLoginQr:
+    """Request a JD login QR image and polling key."""
+
+    def extra(builder: _PacketBuilder) -> None:
+        builder.tlv(
+            34,
+            bytes([qr_type]) + int(size).to_bytes(4, "big", signed=True),
+        )
+        builder.tlv(
+            101,
+            _short_string("") * 4,
+        )
+
+    packet = _build_login_packet(profile, 7, 1, extra)
+    reply_code, fields = await async_wjlogin_request(session, profile, packet)
+    if reply_code != 0:
+        raise JdSmartLoginError(_wjlogin_error_text(reply_code, fields))
+    png = fields.get(35, b"")
+    key = fields.get(36, b"").decode(errors="ignore")
+    if not png or not key:
+        raise JdSmartLoginError("WJLogin did not return a QR image/key")
+    return JdSmartLoginQr(key=key, png=png)
+
+
+async def async_poll_login_qr(
+    session: ClientSession,
+    profile: JdSmartDeviceProfile,
+    key: str,
+) -> JdSmartLoginResult:
+    """Poll a JD login QR key; returns credentials once confirmed."""
+
+    def extra(builder: _PacketBuilder) -> None:
+        builder.tlv(36, key.encode())
+        builder.tlv(34, bytes([1]) + (0).to_bytes(4, "big", signed=True))
+        builder.tlv(101, _short_string("") * 4)
+
+    packet = _build_login_packet(profile, 7, 2, extra)
+    reply_code, fields = await async_wjlogin_request(session, profile, packet)
+    if reply_code == 0:
+        return _login_result_from_fields(fields)
+    message = _wjlogin_error_text(reply_code, fields)
+    upper = message.upper()
+    if "UN_SCANNED" in upper or reply_code == 56:
+        raise JdSmartLoginQrPending("unscanned", message)
+    if "SCANNED" in upper:
+        raise JdSmartLoginQrPending("scanned", message)
+    raise JdSmartLoginError(message)
 
 
 def _parse_cookie(cookie: str) -> list[tuple[str, str]]:

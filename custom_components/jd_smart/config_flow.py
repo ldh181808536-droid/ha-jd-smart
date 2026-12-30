@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 import secrets
+import time
 from typing import Any
 
 import voluptuous as vol
@@ -11,16 +13,28 @@ from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import selector
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.network import get_url
 
 from .api import (
+    _build_cookie_from_tgt,
+    async_login_with_password,
+    async_login_with_sms,
+    async_poll_login_qr,
+    async_request_login_qr,
+    async_send_login_sms,
+    async_get_login_captcha_sid,
     parse_curl_command,
     JdSmartAuthError,
     JdSmartCannotConnectError,
+    JdSmartCaptchaRequired,
     JdSmartClient,
     JdSmartCredentials,
     JdSmartDevice,
     JdSmartDeviceProfile,
     JdSmartError,
+    JdSmartLoginError,
+    JdSmartLoginQrPending,
+    JdSmartLoginResult,
     JdSmartTokenRefreshError,
 )
 from .app_version import async_resolve_app_version, cached_app_version
@@ -62,6 +76,18 @@ from .const import (
 ACTION_ADD_DEVICE = "add_device"
 ACTION_MANUAL_AUTH = "manual_auth"
 ACTION_REFRESH_AUTH = "refresh_auth"
+ACTION_ACCOUNT_LOGIN = "account_login"
+LOGIN_METHOD_QR = "qr"
+LOGIN_METHOD_SMS = "sms"
+LOGIN_METHOD_PASSWORD = "password"
+LOGIN_METHOD_CURL = "curl"
+CONF_LOGIN_METHOD = "login_method"
+CONF_ACCOUNT = "account"
+CONF_PASSWORD = "password"
+CONF_PHONE = "phone"
+CONF_SMS_CODE = "sms_code"
+QR_NOTIFICATION_ID = f"{DOMAIN}_login_qr"
+QR_IMAGE_NAME = "jd_smart_login_qr.png"
 AUTH_KEYS = (
     CONF_COOKIE,
     CONF_TGT,
@@ -86,6 +112,7 @@ def _action_schema() -> vol.Schema:
             vol.Required(CONF_ACTION): selector.SelectSelector(
                 selector.SelectSelectorConfig(
                     options=[
+                        ACTION_ACCOUNT_LOGIN,
                         ACTION_MANUAL_AUTH,
                         ACTION_REFRESH_AUTH,
                         ACTION_ADD_DEVICE,
@@ -188,6 +215,42 @@ def _clean_input(user_input: dict[str, Any]) -> dict[str, Any]:
     return data
 
 
+def _profile_from_data(data: dict[str, Any]) -> JdSmartDeviceProfile:
+    """Build a device profile from login form data."""
+    return JdSmartDeviceProfile(
+        device_id=data[CONF_DEVICE_ID],
+        app_version=cached_app_version(data),
+        platform=data[CONF_PLATFORM],
+        device_model=data[CONF_DEVICE_MODEL],
+        platform_version=data[CONF_PLATFORM_VERSION],
+        channel=data[CONF_CHANNEL],
+        user_agent=data[CONF_USER_AGENT],
+    )
+
+
+def _login_method_schema() -> vol.Schema:
+    """Return login method selector schema."""
+    return vol.Schema(
+        {
+            vol.Required(
+                CONF_LOGIN_METHOD,
+                default=LOGIN_METHOD_QR,
+            ): selector.SelectSelector(
+                selector.SelectSelectorConfig(
+                    options=[
+                        LOGIN_METHOD_QR,
+                        LOGIN_METHOD_SMS,
+                        LOGIN_METHOD_PASSWORD,
+                        LOGIN_METHOD_CURL,
+                    ],
+                    mode=selector.SelectSelectorMode.DROPDOWN,
+                    translation_key=CONF_LOGIN_METHOD,
+                )
+            )
+        }
+    )
+
+
 def _client_from_data(hass: HomeAssistant, data: dict[str, Any]) -> JdSmartClient:
     """Build an API client from config flow data."""
     return JdSmartClient(
@@ -278,9 +341,9 @@ class JdSmartAcConfigFlow(ConfigFlow, domain=DOMAIN):
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Handle the initial step."""
-        if self._async_current_entries() and user_input is None:
+        if self._async_current_entries():
             return await self.async_step_action()
-        return await self.async_step_manual_auth(user_input)
+        return await self.async_step_login_method()
 
     async def async_step_action(
         self, user_input: dict[str, Any] | None = None
@@ -289,6 +352,8 @@ class JdSmartAcConfigFlow(ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         if user_input is not None:
             action = user_input[CONF_ACTION]
+            if action == ACTION_ACCOUNT_LOGIN:
+                return await self.async_step_login_method()
             if action == ACTION_MANUAL_AUTH:
                 return await self.async_step_manual_auth()
             if action == ACTION_ADD_DEVICE:
@@ -301,6 +366,338 @@ class JdSmartAcConfigFlow(ConfigFlow, domain=DOMAIN):
             step_id="action",
             data_schema=_action_schema(),
             errors=errors,
+        )
+
+    async def async_step_login_method(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Choose QR, SMS, password or legacy token/curl login."""
+        if user_input is not None:
+            method = user_input[CONF_LOGIN_METHOD]
+            if hasattr(self, "_qr_key"):
+                del self._qr_key
+            if method == LOGIN_METHOD_QR:
+                return await self.async_step_qr_login()
+            if method == LOGIN_METHOD_SMS:
+                return await self.async_step_sms_login()
+            if method == LOGIN_METHOD_PASSWORD:
+                return await self.async_step_password_login()
+            if method == LOGIN_METHOD_CURL:
+                return await self.async_step_manual_auth()
+        return self.async_show_form(
+            step_id="login_method",
+            data_schema=_login_method_schema(),
+        )
+
+    async def _async_prepare_qr(self, notice: str = "") -> None:
+        """Request a fresh QR code and publish it for viewing in HA."""
+        data = _clean_input({})
+        profile = _profile_from_data(data)
+        session = async_get_clientsession(self.hass)
+        qr = await async_request_login_qr(session, profile)
+
+        www_dir = Path(self.hass.config.path("www"))
+        www_dir.mkdir(parents=True, exist_ok=True)
+        (www_dir / QR_IMAGE_NAME).write_bytes(qr.png)
+        try:
+            base_url = get_url(
+                self.hass,
+                allow_internal=True,
+                allow_external=True,
+                allow_cloud=True,
+            )
+        except Exception:  # noqa: BLE001
+            base_url = (
+                self.hass.config.external_url
+                or self.hass.config.internal_url
+                or "http://homeassistant.local:8123"
+            )
+        qr_url = f"{base_url.rstrip('/')}/local/{QR_IMAGE_NAME}?t={int(time.time())}"
+        self._qr_key = qr.key
+        self._qr_data = data
+        self._qr_url = qr_url
+        self._qr_notice = notice
+        persistent_notification.async_create(
+            self.hass,
+            "请在京东小家 App 中使用扫一扫，扫描下方二维码并确认登录：\n\n"
+            f"![京东小家扫码登录]({qr_url})\n\n"
+            f"[打开二维码图片]({qr_url})",
+            title="京东小家扫码登录",
+            notification_id=QR_NOTIFICATION_ID,
+        )
+
+    def _qr_form(self, errors: dict[str, str] | None = None) -> ConfigFlowResult:
+        """Show the QR confirmation form."""
+        return self.async_show_form(
+            step_id="qr_login",
+            data_schema=vol.Schema({}),
+            errors=errors or {},
+            description_placeholders={
+                "qr_url": getattr(self, "_qr_url", ""),
+                "notice": getattr(self, "_qr_notice", ""),
+            },
+        )
+
+    async def _async_finish_login_flow(
+        self, data: dict[str, Any], devices: list[JdSmartDevice]
+    ) -> ConfigFlowResult:
+        """Persist fresh credentials and continue to device selection."""
+        persistent_notification.async_dismiss(self.hass, QR_NOTIFICATION_ID)
+        if self._async_current_entries():
+            await self._async_update_auth_entries(data)
+            return self.async_abort(reason="auth_updated")
+        self._auth_data = data
+        self._target_entry = None
+        configured_feed_ids = _configured_feed_ids(self._async_current_entries())
+        self._devices = [
+            device
+            for device in devices
+            if device.feed_id not in configured_feed_ids
+        ]
+        if not self._devices:
+            return self.async_abort(reason="no_devices")
+        return await self.async_step_select_device()
+
+    async def _async_fetch_devices_for_login(
+        self, data: dict[str, Any]
+    ) -> list[JdSmartDevice]:
+        """Validate a fresh login and return the account devices."""
+        session = async_get_clientsession(self.hass)
+        if entries := self._async_current_entries():
+            if cached := entries[0].data.get(CONF_LAST_APP_VERSION):
+                data[CONF_LAST_APP_VERSION] = cached
+        await async_resolve_app_version(session, data)
+        client = _client_from_data(self.hass, data)
+        try:
+            return await client.async_get_devices()
+        except JdSmartAuthError:
+            LOGGER.info("JD Smart fresh login device-list failed; refreshing token")
+            await _refresh_auth(self.hass, data)
+            return await _client_from_data(self.hass, data).async_get_devices()
+
+    @staticmethod
+    def _data_from_login_result(result: JdSmartLoginResult) -> dict[str, Any]:
+        """Build entry data from a successful interactive login."""
+        data = _clean_input({})
+        data[CONF_TGT] = result.tgt
+        data[CONF_PIN] = result.pin
+        data[CONF_COOKIE] = _build_cookie_from_tgt("", result.tgt, result.pin)
+        return data
+
+    async def async_step_qr_login(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Login by scanning a QR code with the 京东小家 App."""
+        if not hasattr(self, "_qr_key"):
+            notice = getattr(self, "_login_notice", "")
+            self._login_notice = ""
+            try:
+                await self._async_prepare_qr(notice)
+            except JdSmartLoginError:
+                return self.async_show_form(
+                    step_id="login_method",
+                    data_schema=_login_method_schema(),
+                    errors={"base": "qr_request_failed"},
+                )
+            except JdSmartCannotConnectError:
+                return self.async_show_form(
+                    step_id="login_method",
+                    data_schema=_login_method_schema(),
+                    errors={"base": "cannot_connect"},
+                )
+            return self._qr_form()
+
+        if user_input is None:
+            return self._qr_form()
+
+        profile = _profile_from_data(self._qr_data)
+        session = async_get_clientsession(self.hass)
+        try:
+            result = await async_poll_login_qr(session, profile, self._qr_key)
+        except JdSmartLoginQrPending as err:
+            error = "qr_not_scanned" if err.status == "unscanned" else "qr_not_confirmed"
+            return self._qr_form({"base": error})
+        except JdSmartLoginError as err:
+            LOGGER.info("JD Smart QR login failed: %s", err)
+            return self._qr_form({"base": "qr_login_failed"})
+        except JdSmartCannotConnectError:
+            return self._qr_form({"base": "cannot_connect"})
+
+        data = self._data_from_login_result(result)
+        try:
+            devices = await self._async_fetch_devices_for_login(data)
+        except JdSmartTokenRefreshError:
+            return self._qr_form({"base": "token_refresh_failed"})
+        except JdSmartAuthError:
+            return self._qr_form({"base": "invalid_auth"})
+        except JdSmartCannotConnectError:
+            return self._qr_form({"base": "cannot_connect"})
+        except JdSmartError:
+            return self._qr_form({"base": "cannot_connect"})
+        return await self._async_finish_login_flow(data, devices)
+
+    async def async_step_password_login(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Login with JD account and password."""
+        errors: dict[str, str] = {}
+        placeholders: dict[str, str] = {}
+        if user_input is not None:
+            data = _clean_input({})
+            profile = _profile_from_data(data)
+            session = async_get_clientsession(self.hass)
+            try:
+                sid = await async_get_login_captcha_sid(
+                    session,
+                    profile,
+                    4,
+                    {"loginName": user_input[CONF_ACCOUNT]},
+                )
+                result = await async_login_with_password(
+                    session,
+                    profile,
+                    user_input[CONF_ACCOUNT],
+                    user_input[CONF_PASSWORD],
+                    sid,
+                    "",
+                )
+            except JdSmartCaptchaRequired:
+                self._login_notice = (
+                    "京东安全校验要求完成滑块验证码，无法在 Home Assistant 中自动完成；"
+                    "已切换为扫码登录。请用京东小家 App 扫描下方二维码并确认。"
+                )
+                return await self.async_step_qr_login()
+            except JdSmartLoginError as err:
+                errors["base"] = "login_failed"
+                placeholders["reason"] = str(err)
+            except JdSmartCannotConnectError:
+                errors["base"] = "cannot_connect"
+            else:
+                fresh_data = self._data_from_login_result(result)
+                try:
+                    devices = await self._async_fetch_devices_for_login(fresh_data)
+                except JdSmartTokenRefreshError:
+                    errors["base"] = "token_refresh_failed"
+                except JdSmartAuthError:
+                    errors["base"] = "invalid_auth"
+                except JdSmartCannotConnectError:
+                    errors["base"] = "cannot_connect"
+                except JdSmartError:
+                    errors["base"] = "cannot_connect"
+                else:
+                    return await self._async_finish_login_flow(fresh_data, devices)
+
+        return self.async_show_form(
+            step_id="password_login",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(CONF_ACCOUNT): str,
+                    vol.Required(CONF_PASSWORD): selector.TextSelector(
+                        selector.TextSelectorConfig(
+                            type=selector.TextSelectorType.PASSWORD
+                        )
+                    ),
+                }
+            ),
+            errors=errors,
+            description_placeholders=placeholders,
+        )
+
+    async def async_step_sms_login(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Request an SMS verification code."""
+        errors: dict[str, str] = {}
+        placeholders: dict[str, str] = {}
+        if user_input is not None:
+            data = _clean_input({})
+            profile = _profile_from_data(data)
+            session = async_get_clientsession(self.hass)
+            try:
+                await async_send_login_sms(
+                    session,
+                    profile,
+                    user_input[CONF_PHONE],
+                    "86",
+                )
+            except JdSmartCaptchaRequired:
+                self._login_notice = (
+                    "京东安全校验要求完成滑块验证码，无法在 Home Assistant 中自动完成；"
+                    "已切换为扫码登录。请用京东小家 App 扫描下方二维码并确认。"
+                )
+                return await self.async_step_qr_login()
+            except JdSmartLoginError as err:
+                errors["base"] = "login_failed"
+                placeholders["reason"] = str(err)
+            except JdSmartCannotConnectError:
+                errors["base"] = "cannot_connect"
+            else:
+                self._sms_phone = user_input[CONF_PHONE]
+                return await self.async_step_sms_code()
+
+        return self.async_show_form(
+            step_id="sms_login",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(CONF_PHONE): selector.TextSelector(
+                        selector.TextSelectorConfig(
+                            type=selector.TextSelectorType.TEL
+                        )
+                    )
+                }
+            ),
+            errors=errors,
+            description_placeholders=placeholders,
+        )
+
+    async def async_step_sms_code(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Verify the SMS code and finish login."""
+        errors: dict[str, str] = {}
+        placeholders: dict[str, str] = {"phone": getattr(self, "_sms_phone", "")}
+        if user_input is not None:
+            data = _clean_input({})
+            profile = _profile_from_data(data)
+            session = async_get_clientsession(self.hass)
+            try:
+                result = await async_login_with_sms(
+                    session,
+                    profile,
+                    getattr(self, "_sms_phone", ""),
+                    user_input[CONF_SMS_CODE],
+                    "86",
+                )
+            except JdSmartCaptchaRequired:
+                self._login_notice = (
+                    "京东安全校验要求完成滑块验证码，已切换为扫码登录。"
+                )
+                return await self.async_step_qr_login()
+            except JdSmartLoginError as err:
+                errors["base"] = "login_failed"
+                placeholders["reason"] = str(err)
+            except JdSmartCannotConnectError:
+                errors["base"] = "cannot_connect"
+            else:
+                fresh_data = self._data_from_login_result(result)
+                try:
+                    devices = await self._async_fetch_devices_for_login(fresh_data)
+                except JdSmartTokenRefreshError:
+                    errors["base"] = "token_refresh_failed"
+                except JdSmartAuthError:
+                    errors["base"] = "invalid_auth"
+                except JdSmartCannotConnectError:
+                    errors["base"] = "cannot_connect"
+                except JdSmartError:
+                    errors["base"] = "cannot_connect"
+                else:
+                    return await self._async_finish_login_flow(fresh_data, devices)
+
+        return self.async_show_form(
+            step_id="sms_code",
+            data_schema=vol.Schema({vol.Required(CONF_SMS_CODE): str}),
+            errors=errors,
+            description_placeholders=placeholders,
         )
 
     async def async_step_manual_auth(

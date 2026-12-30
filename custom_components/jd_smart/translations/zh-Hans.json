@@ -12,7 +12,12 @@
       "invalid_curl": "无法解析 curl 命令。请粘贴包含 Cookie 与 tgt 请求头的完整请求，或改为手动逐项填写。",
       "unsupported_device": "暂不支持此设备类型。通知中包含提交 Pull Request 的链接。",
       "token_refresh_failed": "鉴权刷新失败。请查看通知中的详细原因，或手动填写新的鉴权信息。",
-      "unknown": "未知错误"
+      "unknown": "未知错误",
+      "login_failed": "登录失败：{reason}",
+      "qr_request_failed": "获取京东登录二维码失败，请重试或换一种登录方式。",
+      "qr_not_scanned": "二维码尚未扫描。请用京东小家 App 扫码并确认后再提交。",
+      "qr_not_confirmed": "已扫码但尚未确认。请在京东小家 App 中点击确认后再提交。",
+      "qr_login_failed": "扫码登录失败或二维码已过期，请重新选择扫码登录刷新二维码。"
     },
     "step": {
       "action": {
@@ -70,6 +75,34 @@
           "selected_devices": "设备"
         },
         "description": "选择一个或多个要添加的设备（空调、取暖器或智能插座）。已配置的设备会被隐藏。"
+      },
+      "login_method": {
+        "data": {
+          "login_method": "登录方式"
+        },
+        "description": "选择登录方式。推荐使用扫码登录，因为京东账号密码/短信登录通常会触发滑块验证码。"
+      },
+      "qr_login": {
+        "description": "{notice}\n\n请打开京东小家 App，使用扫一扫扫描下方二维码并确认登录：\n{qr_url}\n\n如果看不到图片，请打开上面的链接。在 App 中确认后，点击提交完成登录。"
+      },
+      "password_login": {
+        "data": {
+          "account": "京东账号 / 手机号",
+          "password": "密码"
+        },
+        "description": "使用京东账号和密码登录。{reason}"
+      },
+      "sms_login": {
+        "data": {
+          "phone": "手机号"
+        },
+        "description": "输入手机号获取京东登录验证码。{reason}"
+      },
+      "sms_code": {
+        "data": {
+          "sms_code": "验证码"
+        },
+        "description": "请输入发送到 {phone} 的验证码。{reason}"
       }
     }
   },
@@ -78,7 +111,16 @@
       "options": {
         "add_device": "添加设备",
         "manual_auth": "手动填写鉴权信息",
-        "refresh_auth": "刷新鉴权信息"
+        "refresh_auth": "刷新鉴权信息",
+        "account_login": "账号 / 验证码 / 扫码登录"
+      }
+    },
+    "login_method": {
+      "options": {
+        "qr": "扫码登录（推荐）",
+        "sms": "手机验证码登录",
+        "password": "账号密码登录",
+        "curl": "粘贴令牌 / curl 抓包"
       }
     }
   },
