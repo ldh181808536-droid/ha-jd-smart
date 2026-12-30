@@ -36,6 +36,7 @@ class JdSmartSensorDescription(SensorEntityDescription):
     """JD Smart sensor description."""
 
     stream_id: str
+    value_map: dict[str, str] | None = None
 
 
 SENSORS: tuple[JdSmartSensorDescription, ...] = (
@@ -127,6 +128,11 @@ HEATER_SENSORS: tuple[JdSmartSensorDescription, ...] = (
         key="heater_state",
         stream_id="State",
         translation_key="heater_state",
+        # Observed on the Airmate convection heater: the cloud reports 0 while
+        # the unit is switched off and 1 while it is switched on. The value does
+        # not change between heating and holding temperature, so only the power
+        # state is named here and any other value is shown raw.
+        value_map={"0": "关机", "1": "开机"},
         entity_category=EntityCategory.DIAGNOSTIC,
     ),
     JdSmartSensorDescription(
@@ -306,14 +312,21 @@ class JdSmartSensor(JdSmartEntity, SensorEntity):
                 return float(value)
             except (TypeError, ValueError):
                 return None
+        value_map = self.entity_description.value_map
+        if value_map:
+            return value_map.get(str(value), str(value))
         return value
 
     @property
     def extra_state_attributes(self) -> dict[str, Any] | None:
         """Expose the raw value for power sensors so scaling is auditable."""
+        value = self.streams.get(self._stream_id)
+        if self.entity_description.value_map is not None:
+            if value is None:
+                return None
+            return {"raw_state": value, "stream_id": self._stream_id}
         if self.entity_description.device_class is not SensorDeviceClass.POWER:
             return None
-        value = self.streams.get(self._stream_id)
         if value is None:
             return None
         return {"raw_value": value, "stream_id": self._stream_id}
