@@ -132,7 +132,8 @@ HEATER_SENSORS: tuple[JdSmartSensorDescription, ...] = (
             "2": "温探短路",
             "3": "缺水报警",
         },
-        entity_category=EntityCategory.DIAGNOSTIC,
+        # Fault state belongs on the device card next to the climate controls,
+        # not hidden in the diagnostic group.
     ),
     JdSmartSensorDescription(
         key="heater_state",
