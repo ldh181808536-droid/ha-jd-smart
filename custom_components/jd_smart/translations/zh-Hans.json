@@ -1,0 +1,197 @@
+{
+  "config": {
+    "abort": {
+      "already_configured": "设备已经配置",
+      "auth_refreshed": "京东小家鉴权信息刷新成功。",
+      "auth_updated": "京东小家鉴权信息更新成功。",
+      "no_devices": "未发现新的设备。已配置的设备会被隐藏。"
+    },
+    "error": {
+      "cannot_connect": "连接失败",
+      "invalid_auth": "认证无效",
+      "invalid_curl": "无法解析 curl 命令。请粘贴包含 Cookie 与 tgt 请求头的完整请求，或改为手动逐项填写。",
+      "unsupported_device": "暂不支持此设备类型。通知中包含提交 Pull Request 的链接。",
+      "token_refresh_failed": "鉴权刷新失败。请查看通知中的详细原因，或手动填写新的鉴权信息。",
+      "unknown": "未知错误"
+    },
+    "step": {
+      "action": {
+        "data": {
+          "action": "操作"
+        },
+        "description": "选择要继续执行的京东小家操作。"
+      },
+      "reauth_confirm": {
+        "data": {
+          "channel": "渠道",
+          "cookie": "Cookie",
+          "device_id": "设备 ID",
+          "device_model": "设备型号",
+          "pin": "PIN",
+          "platform": "平台",
+          "platform_version": "平台版本",
+          "sgm_context": "Sgm-Context",
+          "tgt": "TGT",
+          "user_agent": "User-Agent"
+        },
+        "description": "更新京东小家认证信息。"
+      },
+      "user": {
+        "data": {
+          "curl": "粘贴 curl 命令（可选）",
+          "channel": "渠道",
+          "cookie": "Cookie",
+          "device_id": "设备 ID",
+          "device_model": "设备型号",
+          "pin": "PIN",
+          "platform": "平台",
+          "platform_version": "平台版本",
+          "sgm_context": "Sgm-Context",
+          "tgt": "TGT",
+          "user_agent": "User-Agent"
+        },
+        "data_description": {
+          "curl": "直接粘贴京东小家 App 的完整 curl 请求，会自动填好 Cookie、tgt、Sgm-Context、User-Agent 以及平台相关参数。已手动填写的项目优先保留。",
+          "channel": "可用抓包中的请求渠道。",
+          "cookie": "从京东小家 App 抓包复制的 Cookie。",
+          "device_id": "公开请求中的 device_id。留空则自动生成。",
+          "device_model": "请求中的 hard_platform/appplatform 值。",
+          "pin": "可选京东账号 PIN，用于刷新 token。",
+          "platform": "可用抓包中的 plat 原值。",
+          "platform_version": "请求中的 plat_version/appplatformversion 值。",
+          "sgm_context": "可用抓包中的 Sgm-Context 请求头，可选。",
+          "tgt": "京东 App 的 A2/wskey/tgt token。",
+          "user_agent": "可用抓包中的 User-Agent。"
+        },
+        "description": "输入京东小家 App 抓包中的认证信息。集成会在认证后自动拉取设备列表。"
+      },
+      "select_device": {
+        "data": {
+          "selected_devices": "设备"
+        },
+        "description": "选择一个或多个要添加的设备（空调、取暖器或智能插座）。已配置的设备会被隐藏。"
+      }
+    }
+  },
+  "selector": {
+    "action": {
+      "options": {
+        "add_device": "添加设备",
+        "manual_auth": "手动填写鉴权信息",
+        "refresh_auth": "刷新鉴权信息"
+      }
+    }
+  },
+  "entity": {
+    "climate": {
+      "air_conditioner": {
+        "name": "空调",
+        "state_attributes": {
+          "fan_mode": {
+            "state": {
+              "auto": "自动",
+              "high": "高风",
+              "low": "低风",
+              "medium": "中风",
+              "silent": "静音"
+            }
+          },
+          "preset_mode": {
+            "state": {
+              "child": "儿童睡眠",
+              "elderly": "老人睡眠",
+              "normal": "一般睡眠",
+              "off": "关闭",
+              "youth": "青年睡眠"
+            }
+          },
+          "swing_mode": {
+            "state": {
+              "auto": "自动",
+              "direction_1": "风向 1",
+              "direction_2": "风向 2",
+              "direction_3": "风向 3",
+              "direction_4": "风向 4",
+              "direction_5": "风向 5",
+              "direction_6": "风向 6",
+              "swing": "扫风"
+            }
+          }
+        }
+      },
+      "heater": {
+        "name": "取暖器"
+      }
+    },
+    "select": {
+      "horizontal_direction": {
+        "name": "左右风",
+        "state": {
+          "direct": "定向",
+          "swing": "扫风"
+        }
+      }
+    },
+    "sensor": {
+      "clean_runtime": {
+        "name": "清洁累计时间"
+      },
+      "current_humidity": {
+        "name": "当前湿度"
+      },
+      "current_power": {
+        "name": "当前功率"
+      },
+      "current_temperature": {
+        "name": "当前温度"
+      },
+      "mdp_mode": {
+        "name": "MDP 模式"
+      },
+      "protection_state": {
+        "name": "保护状态"
+      },
+      "runtime_total": {
+        "name": "运行总时长"
+      },
+      "speaker_raw": {
+        "name": "蜂鸣器原始值"
+      },
+      "tvoc": {
+        "name": "TVOC"
+      },
+      "heater_error": {
+        "name": "故障代码"
+      },
+      "heater_state": {
+        "name": "工作状态"
+      },
+      "heater_timer": {
+        "name": "定时小时"
+      }
+    },
+    "switch": {
+      "backlight": {
+        "name": "背光灯"
+      },
+      "display": {
+        "name": "屏显"
+      },
+      "power": {
+        "name": "电源"
+      },
+      "powerful": {
+        "name": "强力"
+      },
+      "heater_display": {
+        "name": "屏显"
+      },
+      "heater_child_lock": {
+        "name": "童锁"
+      },
+      "heater_humidity": {
+        "name": "加湿"
+      }
+    }
+  }
+}
