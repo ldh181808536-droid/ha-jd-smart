@@ -122,9 +122,16 @@ HEATER_SENSORS: tuple[JdSmartSensorDescription, ...] = (
         key="heater_error",
         stream_id="Error",
         translation_key="heater_error",
-        # The JD Home app shows "无报警" (no alarm) for Error=0; other codes are
-        # not documented, so they stay raw numbers for now.
-        value_map={"0": "无报警"},
+        # The App's "故障" row reads this same stream. Error=0 is confirmed as
+        # "无报警" on the Airmate heater; the remaining labels follow the enum
+        # order published in the device thing model (温探开路 / 温探短路 /
+        # 缺水报警), while any other value stays raw.
+        value_map={
+            "0": "无报警",
+            "1": "温探开路",
+            "2": "温探短路",
+            "3": "缺水报警",
+        },
         entity_category=EntityCategory.DIAGNOSTIC,
     ),
     JdSmartSensorDescription(
