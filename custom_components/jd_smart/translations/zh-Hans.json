@@ -123,6 +123,11 @@
         "name": "取暖器"
       }
     },
+    "number": {
+      "heater_timer_hours": {
+        "name": "定时关机"
+      }
+    },
     "select": {
       "horizontal_direction": {
         "name": "左右风",

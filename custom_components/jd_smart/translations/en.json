@@ -123,6 +123,11 @@
         "name": "Heater"
       }
     },
+    "number": {
+      "heater_timer_hours": {
+        "name": "Timer shutdown"
+      }
+    },
     "select": {
       "horizontal_direction": {
         "name": "Horizontal direction",

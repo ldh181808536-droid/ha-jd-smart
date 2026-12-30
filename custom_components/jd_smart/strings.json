@@ -123,6 +123,11 @@
         "name": "Heater"
       }
     },
+    "number": {
+      "heater_timer_hours": {
+        "name": "Timer shutdown"
+      }
+    },
     "sensor": {
       "clean_runtime": {
         "name": "Clean runtime"
