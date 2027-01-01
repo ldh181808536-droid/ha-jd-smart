@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import random
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Awaitable, Callable, TypeVar
 
 import homeassistant.util.dt as dt_util
@@ -52,6 +53,12 @@ class JdSmartRuntimeData:
     coordinators: dict[str, JdSmartCoordinator]
     auth_retry_manager: JdSmartAuthRetryManager
     version_refresh_cancel: Callable[[], None] | None = None
+
+
+def _random_scan_interval() -> timedelta:
+    """在 60 秒基准的 65%~150% 之间随机取值，避免固定频率轮询云端。"""
+    base = DEFAULT_SCAN_INTERVAL.total_seconds()
+    return timedelta(seconds=random.randint(int(base * 0.65), int(base * 1.5)))
 
 
 class JdSmartAuthRetryManager:
@@ -234,7 +241,7 @@ class JdSmartCoordinator(DataUpdateCoordinator[JdSmartSnapshot]):
             LOGGER,
             config_entry=entry,
             name=DOMAIN,
-            update_interval=DEFAULT_SCAN_INTERVAL,
+            update_interval=_random_scan_interval(),
         )
         self.client = client
         self.feed_id = feed_id
@@ -249,6 +256,8 @@ class JdSmartCoordinator(DataUpdateCoordinator[JdSmartSnapshot]):
 
     async def _async_update_data(self) -> JdSmartSnapshot:
         """Fetch latest snapshot."""
+        if self._fast_poll_cancel is None:
+            self.update_interval = _random_scan_interval()
         self.auth_retry_pending = False
         digest = self.data.digest if self.data else ""
         failed_tgt = self.client.credentials.tgt
@@ -537,5 +546,5 @@ class JdSmartCoordinator(DataUpdateCoordinator[JdSmartSnapshot]):
     @callback
     def _reset_polling(self, _now: datetime) -> None:
         """Reset polling interval."""
-        self.update_interval = DEFAULT_SCAN_INTERVAL
+        self.update_interval = _random_scan_interval()
         self._fast_poll_cancel = None
