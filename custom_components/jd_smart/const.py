@@ -7,9 +7,9 @@ import logging
 DOMAIN = "jd_smart"
 LOGGER = logging.getLogger(__package__)
 
-DEFAULT_SCAN_INTERVAL = timedelta(seconds=60)
+DEFAULT_SCAN_INTERVAL = timedelta(minutes=30)
 FAST_POLL_INTERVAL = timedelta(seconds=2)
-FAST_POLL_DURATION = timedelta(seconds=10)
+FAST_POLL_DURATION = timedelta(seconds=20)
 AUTH_REFRESH_RETRY_DELAYS = (
     timedelta(minutes=5),
     timedelta(minutes=10),

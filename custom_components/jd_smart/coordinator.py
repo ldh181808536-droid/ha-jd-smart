@@ -40,6 +40,7 @@ from .const import (
     UPDATE_AUTH_FAILURE_THRESHOLD,
     auth_refresh_notification_ids,
 )
+from .poll_guard import PollGuard, is_poll_blocked
 
 type JdSmartConfigEntry = ConfigEntry[JdSmartRuntimeData]
 _T = TypeVar("_T")
@@ -56,9 +57,9 @@ class JdSmartRuntimeData:
 
 
 def _random_scan_interval() -> timedelta:
-    """在 60 秒基准的 65%~150% 之间随机取值，避免固定频率轮询云端。"""
+    """在 30 分钟基准的 70%~140% 之间随机取值（21~42 分钟）。"""
     base = DEFAULT_SCAN_INTERVAL.total_seconds()
-    return timedelta(seconds=random.randint(int(base * 0.65), int(base * 1.5)))
+    return timedelta(seconds=random.randint(int(base * 0.7), int(base * 1.4)))
 
 
 class JdSmartAuthRetryManager:
@@ -252,7 +253,29 @@ class JdSmartCoordinator(DataUpdateCoordinator[JdSmartSnapshot]):
         self._fast_poll_cancel: Callable[[], None] | None = None
         self._consecutive_update_failures = 0
         self.auth_retry_pending = False
+        self._poll_guard = PollGuard(
+            hass,
+            f"{DOMAIN}_{feed_id}",
+            device_name or f"京东小家设备 {feed_id}",
+        )
         auth_retry_manager.register_coordinator(self)
+
+    async def _async_pause_poll(self, reason: Any) -> None:
+        """拒绝/黑名单时停止自动轮询并推送告警。"""
+        if self._fast_poll_cancel:
+            self._fast_poll_cancel()
+            self._fast_poll_cancel = None
+        self.update_interval = None
+        await self._poll_guard.async_pause(reason)
+
+    async def async_manual_refresh(self) -> None:
+        """手动刷新：恢复轮询后再拉取一次。"""
+        if self._fast_poll_cancel:
+            self._fast_poll_cancel()
+            self._fast_poll_cancel = None
+        self._poll_guard.reset()
+        self.update_interval = _random_scan_interval()
+        await self.async_request_refresh()
 
     async def _async_update_data(self) -> JdSmartSnapshot:
         """Fetch latest snapshot."""
@@ -266,6 +289,8 @@ class JdSmartCoordinator(DataUpdateCoordinator[JdSmartSnapshot]):
             self._consecutive_update_failures = 0
             self.auth_retry_manager.async_mark_recovered()
             await self._async_refresh_timed_tasks()
+            if self._poll_guard.paused:
+                self._poll_guard.reset()
             return snapshot
         except JdSmartAuthError as err:
             LOGGER.info("JD Smart snapshot authentication failed; refreshing token")
@@ -282,6 +307,11 @@ class JdSmartCoordinator(DataUpdateCoordinator[JdSmartSnapshot]):
             try:
                 snapshot = await self._async_fetch_snapshot(digest)
             except JdSmartError as retry_err:
+                if is_poll_blocked(retry_err):
+                    await self._async_pause_poll(retry_err)
+                    raise UpdateFailed(
+                        f"京东小家轮询已暂停: {retry_err}"
+                    ) from retry_err
                 if isinstance(retry_err, JdSmartLoginExpiredError):
                     self.auth_retry_manager.async_mark_recovered()
                     raise ConfigEntryAuthFailed("JD Smart login expired") from retry_err
@@ -293,6 +323,8 @@ class JdSmartCoordinator(DataUpdateCoordinator[JdSmartSnapshot]):
             self._consecutive_update_failures = 0
             self.auth_retry_manager.async_mark_recovered()
             await self._async_refresh_timed_tasks()
+            if self._poll_guard.paused:
+                self._poll_guard.reset()
             return snapshot
         except JdSmartCannotConnectError as err:
             if self.data is None:
@@ -309,6 +341,9 @@ class JdSmartCoordinator(DataUpdateCoordinator[JdSmartSnapshot]):
             )
             raise UpdateFailed(f"Unable to reach JD Smart: {err}") from err
         except JdSmartError as err:
+            if is_poll_blocked(err):
+                await self._async_pause_poll(err)
+                raise UpdateFailed(f"京东小家轮询已暂停: {err}") from err
             await self._async_handle_update_failure(err)
         raise UpdateFailed("Unable to update JD Smart")
 
@@ -535,6 +570,8 @@ class JdSmartCoordinator(DataUpdateCoordinator[JdSmartSnapshot]):
     @callback
     def trigger_fast_polling(self) -> None:
         """Temporarily poll faster after a control command."""
+        if self._poll_guard.paused:
+            return
         self.update_interval = FAST_POLL_INTERVAL
         if self._fast_poll_cancel:
             self._fast_poll_cancel()

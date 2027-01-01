@@ -53,6 +53,7 @@ from .coordinator import (
 from .services import async_setup_services
 
 PLATFORMS: list[Platform] = [
+    Platform.BUTTON,
     Platform.CLIMATE,
     Platform.NUMBER,
     Platform.SWITCH,
