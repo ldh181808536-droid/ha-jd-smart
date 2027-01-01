@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import random
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -221,6 +222,22 @@ class JdSmartAuthRetryManager:
             self._retry_cancel = None
 
 
+# 控制受理后设备回报可能滞后：这段窗口内压住迟到快照，避免卡片闪回旧状态。
+SETTLE_HOLD_SECONDS = 8.0
+SETTLE_TTL_SECONDS = 60.0
+SETTLE_MISMATCHES = 2
+
+
+@dataclass
+class _StreamSettle:
+    """One accepted command value waiting for the device to report it."""
+
+    value: str
+    expiry: float
+    hold_until: float
+    mismatches: int = 0
+
+
 class JdSmartCoordinator(DataUpdateCoordinator[JdSmartSnapshot]):
     """Data coordinator for JD Smart."""
 
@@ -253,6 +270,8 @@ class JdSmartCoordinator(DataUpdateCoordinator[JdSmartSnapshot]):
         self._fast_poll_cancel: Callable[[], None] | None = None
         self._consecutive_update_failures = 0
         self.auth_retry_pending = False
+        # stream -> 已受理但设备尚未回报的目标值（hold 窗口内压住迟到快照）
+        self._settle: dict[str, _StreamSettle] = {}
         self._poll_guard = PollGuard(
             hass,
             f"{DOMAIN}_{feed_id}",
@@ -291,7 +310,7 @@ class JdSmartCoordinator(DataUpdateCoordinator[JdSmartSnapshot]):
             await self._async_refresh_timed_tasks()
             if self._poll_guard.paused:
                 self._poll_guard.reset()
-            return snapshot
+            return self._apply_settle(snapshot)
         except JdSmartAuthError as err:
             LOGGER.info("JD Smart snapshot authentication failed; refreshing token")
             if not await self.auth_retry_manager.async_handle_auth_failure(
@@ -325,7 +344,7 @@ class JdSmartCoordinator(DataUpdateCoordinator[JdSmartSnapshot]):
             await self._async_refresh_timed_tasks()
             if self._poll_guard.paused:
                 self._poll_guard.reset()
-            return snapshot
+            return self._apply_settle(snapshot)
         except JdSmartCannotConnectError as err:
             if self.data is None:
                 raise ConfigEntryNotReady from err
@@ -385,6 +404,52 @@ class JdSmartCoordinator(DataUpdateCoordinator[JdSmartSnapshot]):
                 )
         return snapshot
 
+    def _remember_settle(self, commands: dict[str, object]) -> None:
+        """Remember accepted values so late snapshots cannot undo them."""
+        now = time.monotonic()
+        for key, value in commands.items():
+            self._settle[str(key)] = _StreamSettle(
+                value=str(value),
+                expiry=now + SETTLE_TTL_SECONDS,
+                hold_until=now + SETTLE_HOLD_SECONDS,
+            )
+
+    def _apply_settle(self, snapshot: JdSmartSnapshot) -> JdSmartSnapshot:
+        """Keep accepted values on screen until the device reports them.
+
+        控制后马上刷新时，云端常常还返回命令前的快照；直接写进协调器
+        会让卡片先跳新值、再闪回旧值、再跳一次。窗口内改为沿用已受理值，
+        持续相反才认定设备未执行。
+        """
+        if not self._settle or not snapshot.streams:
+            return snapshot
+        now = time.monotonic()
+        streams = dict(snapshot.streams)
+        for key, settle in list(self._settle.items()):
+            if now >= settle.expiry:
+                self._settle.pop(key, None)
+                continue
+            current = streams.get(key)
+            if current is not None and str(current) == settle.value:
+                self._settle.pop(key, None)
+                continue
+            if now < settle.hold_until:
+                streams[key] = settle.value
+                continue
+            settle.mismatches += 1
+            if settle.mismatches < SETTLE_MISMATCHES:
+                streams[key] = settle.value
+            else:
+                self._settle.pop(key, None)
+        if streams == snapshot.streams:
+            return snapshot
+        return JdSmartSnapshot(
+            digest=snapshot.digest,
+            status=snapshot.status,
+            from_device_success=snapshot.from_device_success,
+            streams=streams,
+        )
+
     async def async_control_streams(self, commands: dict[str, object]) -> None:
         """Control streams and refresh state."""
         failed_tgt = self.client.credentials.tgt
@@ -435,11 +500,44 @@ class JdSmartCoordinator(DataUpdateCoordinator[JdSmartSnapshot]):
                         from_device_success=snapshot.from_device_success,
                         streams=snapshot.streams,
                     )
-                self.async_set_updated_data(snapshot)
+                # 受理后立即记录期望值，挡住后续快照里的旧值
+                self._remember_settle(commands)
+                self.async_set_updated_data(self._apply_settle(snapshot))
             elif self.data is None:
-                self.async_set_updated_data(snapshot)
+                self._remember_settle(commands)
+                self.async_set_updated_data(self._apply_settle(snapshot))
+            else:
+                # The command was accepted but the response did not carry the
+                # new stream values. Merge the requested values into the last
+                # known snapshot so the card does not briefly revert to old state.
+                merged_streams = dict(self.data.streams)
+                merged_streams.update(
+                    {key: str(value) for key, value in commands.items()}
+                )
+                self._remember_settle(commands)
+                self.async_set_updated_data(
+                    self._apply_settle(
+                        JdSmartSnapshot(
+                            digest=self.data.digest,
+                            status=snapshot.status or self.data.status,
+                            from_device_success=snapshot.from_device_success,
+                            streams=merged_streams,
+                        )
+                    )
+                )
         self.trigger_fast_polling()
-        await self.async_request_refresh()
+        try:
+            await self.async_request_refresh()
+        except UpdateFailed as err:
+            # A transient read failure after an accepted command should not make
+            # the action appear failed; fast polling will confirm the result.
+            if is_poll_blocked(err):
+                await self._async_pause_poll(err)
+                raise
+            LOGGER.warning(
+                "JD Smart control accepted, but post-control refresh failed: %s",
+                err,
+            )
 
     async def _async_refresh_timed_tasks(self) -> None:
         """Fetch cloud timed tasks for heaters without failing state updates."""
