@@ -414,6 +414,17 @@ class JdSmartCoordinator(DataUpdateCoordinator[JdSmartSnapshot]):
                 hold_until=now + SETTLE_HOLD_SECONDS,
             )
 
+    def _rollback_control(
+        self,
+        commands: dict[str, object],
+        previous: JdSmartSnapshot | None,
+    ) -> None:
+        """Remove a pending optimistic value after a definite command failure."""
+        for key in commands:
+            self._settle.pop(str(key), None)
+        if previous is not None:
+            self.async_set_updated_data(previous)
+
     def _apply_settle(self, snapshot: JdSmartSnapshot) -> JdSmartSnapshot:
         """Keep accepted values on screen until the device reports them.
 
@@ -451,46 +462,71 @@ class JdSmartCoordinator(DataUpdateCoordinator[JdSmartSnapshot]):
         )
 
     async def async_control_streams(self, commands: dict[str, object]) -> None:
-        """Control streams and refresh state."""
+        """Control streams with immediate optimistic state, like the app."""
         failed_tgt = self.client.credentials.tgt
-        try:
-            snapshot = await self.client.async_control_streams(self.feed_id, commands)
-        except JdSmartAuthError as err:
-            LOGGER.warning(
-                "JD Smart control authentication failed: "
-                "feed_id=%s, commands=%s, error=%s",
-                self.feed_id,
-                commands,
-                err,
+        previous = self.data
+        # 点击后先把目标值写进卡片，再发网络请求；失败时回滚，
+        # 成功后的旧快照由 settle 窗口挡住，不用等控制接口返回才刷新。
+        self._remember_settle(commands)
+        if previous is not None:
+            optimistic_streams = dict(previous.streams)
+            optimistic_streams.update(
+                {str(key): str(value) for key, value in commands.items()}
             )
-            try:
-                if not await self.auth_retry_manager.async_handle_auth_failure(
-                    failed_tgt, err
-                ):
-                    raise UpdateFailed("JD Smart authentication refresh is scheduled")
-                snapshot = await self.client.async_control_streams(
-                    self.feed_id,
-                    commands,
+            self.async_set_updated_data(
+                JdSmartSnapshot(
+                    digest=previous.digest,
+                    status=previous.status,
+                    from_device_success=previous.from_device_success,
+                    streams=optimistic_streams,
                 )
-            except JdSmartError as refresh_err:
-                self.auth_retry_manager.async_schedule_failure(refresh_err)
+            )
+        try:
+            try:
+                snapshot = await self.client.async_control_streams(
+                    self.feed_id, commands
+                )
+            except JdSmartAuthError as err:
                 LOGGER.warning(
-                    "JD Smart control failed after token refresh: "
+                    "JD Smart control authentication failed: "
                     "feed_id=%s, commands=%s, error=%s",
                     self.feed_id,
                     commands,
-                    refresh_err,
+                    err,
                 )
-                raise UpdateFailed("Unable to control JD Smart") from refresh_err
-            self.auth_retry_manager.async_mark_recovered()
-        except JdSmartError as err:
-            LOGGER.warning(
-                "JD Smart control failed: feed_id=%s, commands=%s, error=%s",
-                self.feed_id,
-                commands,
-                err,
-            )
-            raise UpdateFailed("Unable to control JD Smart") from err
+                try:
+                    if not await self.auth_retry_manager.async_handle_auth_failure(
+                        failed_tgt, err
+                    ):
+                        raise UpdateFailed(
+                            "JD Smart authentication refresh is scheduled"
+                        )
+                    snapshot = await self.client.async_control_streams(
+                        self.feed_id,
+                        commands,
+                    )
+                except JdSmartError as refresh_err:
+                    self.auth_retry_manager.async_schedule_failure(refresh_err)
+                    LOGGER.warning(
+                        "JD Smart control failed after token refresh: "
+                        "feed_id=%s, commands=%s, error=%s",
+                        self.feed_id,
+                        commands,
+                        refresh_err,
+                    )
+                    raise UpdateFailed("Unable to control JD Smart") from refresh_err
+                self.auth_retry_manager.async_mark_recovered()
+            except JdSmartError as err:
+                LOGGER.warning(
+                    "JD Smart control failed: feed_id=%s, commands=%s, error=%s",
+                    self.feed_id,
+                    commands,
+                    err,
+                )
+                raise UpdateFailed("Unable to control JD Smart") from err
+        except Exception:
+            self._rollback_control(commands, previous)
+            raise
         if snapshot is not None:
             if snapshot.streams:
                 if not snapshot.digest and self.data is not None:
@@ -500,11 +536,8 @@ class JdSmartCoordinator(DataUpdateCoordinator[JdSmartSnapshot]):
                         from_device_success=snapshot.from_device_success,
                         streams=snapshot.streams,
                     )
-                # 受理后立即记录期望值，挡住后续快照里的旧值
-                self._remember_settle(commands)
                 self.async_set_updated_data(self._apply_settle(snapshot))
             elif self.data is None:
-                self._remember_settle(commands)
                 self.async_set_updated_data(self._apply_settle(snapshot))
             else:
                 # The command was accepted but the response did not carry the
@@ -514,7 +547,6 @@ class JdSmartCoordinator(DataUpdateCoordinator[JdSmartSnapshot]):
                 merged_streams.update(
                     {key: str(value) for key, value in commands.items()}
                 )
-                self._remember_settle(commands)
                 self.async_set_updated_data(
                     self._apply_settle(
                         JdSmartSnapshot(
@@ -525,19 +557,8 @@ class JdSmartCoordinator(DataUpdateCoordinator[JdSmartSnapshot]):
                         )
                     )
                 )
+        # 快轮会主动在 2 秒后刷新，不阻塞服务调用等待远端回读。
         self.trigger_fast_polling()
-        try:
-            await self.async_request_refresh()
-        except UpdateFailed as err:
-            # A transient read failure after an accepted command should not make
-            # the action appear failed; fast polling will confirm the result.
-            if is_poll_blocked(err):
-                await self._async_pause_poll(err)
-                raise
-            LOGGER.warning(
-                "JD Smart control accepted, but post-control refresh failed: %s",
-                err,
-            )
 
     async def _async_refresh_timed_tasks(self) -> None:
         """Fetch cloud timed tasks for heaters without failing state updates."""
@@ -677,6 +698,9 @@ class JdSmartCoordinator(DataUpdateCoordinator[JdSmartSnapshot]):
         self._fast_poll_cancel = async_track_point_in_utc_time(
             self.hass, self._reset_polling, end
         )
+        # update_interval 的 setter 不会重排已经注册的定时器，
+        # 必须显式重排，否则快轮要等旧的长轮询定时器到期才生效。
+        self._schedule_refresh()
 
     @callback
     def _reset_polling(self, _now: datetime) -> None:
